@@ -51,6 +51,11 @@ impl WpilogSchema {
             .and_then(|&idx| self.columns.get(idx))
     }
 
+    /// Gets the column index for a given entry ID (O(1) lookup).
+    pub fn column_index_by_entry(&self, entry_id: u32) -> Option<usize> {
+        self.entry_to_index.get(&entry_id).copied()
+    }
+
     /// Gets all columns in the schema.
     pub fn columns(&self) -> &[ColumnInfo] {
         &self.columns

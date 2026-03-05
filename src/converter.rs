@@ -26,21 +26,24 @@ impl WpilogConverter {
             ));
         }
 
-        // First pass: build struct registry and infer schema
-        let (registry, schema) = Self::build_registry_and_schema(&reader)?;
+        // First pass: build struct registry and infer schema + count timestamps
+        let (registry, schema, unique_ts_count) = Self::build_registry_and_schema(&reader)?;
 
         // Second pass: accumulate data
-        Self::accumulate_data(reader, &schema, registry)
+        Self::accumulate_data(reader, &schema, registry, unique_ts_count)
     }
 
     /// First pass: builds struct registry from structschema entries and infers schema.
-    /// Optimized to use a single loop by processing both struct schemas and main schema columns simultaneously.
-    fn build_registry_and_schema(reader: &DataLogReader) -> Result<(StructRegistry, WpilogSchema)> {
+    /// Also counts unique timestamps for capacity estimation.
+    /// Returns (registry, schema, unique_timestamp_count).
+    pub(crate) fn build_registry_and_schema(reader: &DataLogReader) -> Result<(StructRegistry, WpilogSchema, usize)> {
         let mut registry = StructRegistry::new();
         let mut schema = WpilogSchema::new();
         let mut schema_entries = std::collections::HashMap::new();
         let mut schema_defs = std::collections::HashMap::new();
         let mut finished_entries = std::collections::HashSet::new();
+        let mut unique_timestamp_count: usize = 0;
+        let mut last_timestamp: Option<u64> = None;
 
         // Single pass: collect struct schema definitions AND infer main schema simultaneously
         for record_result in reader.records()? {
@@ -78,11 +81,18 @@ impl WpilogConverter {
                 // Track finished entries (needed by both processes)
                 let entry_id = record.get_finish_entry()?;
                 finished_entries.insert(entry_id);
-            } else if !record.is_control() && schema_entries.contains_key(&record.entry) {
-                // This is struct schema data - collect it immediately
-                let struct_name = schema_entries.get(&record.entry).unwrap().clone();
-                let schema_text = record.get_string();
-                schema_defs.insert(struct_name, schema_text);
+            } else if !record.is_control() {
+                if schema_entries.contains_key(&record.entry) {
+                    // This is struct schema data - collect it immediately
+                    let struct_name = schema_entries.get(&record.entry).unwrap().clone();
+                    let schema_text = record.get_string();
+                    schema_defs.insert(struct_name, schema_text);
+                }
+                // Count unique timestamps
+                if last_timestamp != Some(record.timestamp) {
+                    unique_timestamp_count += 1;
+                    last_timestamp = Some(record.timestamp);
+                }
             }
         }
 
@@ -129,7 +139,7 @@ impl WpilogConverter {
             }
         }
 
-        Ok((registry, schema))
+        Ok((registry, schema, unique_timestamp_count))
     }
 
     /// Second pass: accumulates data into a DataFrame.
@@ -137,20 +147,18 @@ impl WpilogConverter {
         reader: DataLogReader,
         schema: &WpilogSchema,
         registry: StructRegistry,
+        capacity: usize,
     ) -> Result<DataFrame> {
         // Create deserializer for struct data
         let deserializer = StructDeserializer::new(&registry);
-
-        // Estimate capacity (rough approximation)
-        let estimated_records = reader.data.len() / 25;
 
         // Build column names and types
         let column_names: Vec<String> = schema.columns().iter().map(|c| c.name.clone()).collect();
         let column_types: Vec<PolarsDataType> =
             schema.columns().iter().map(|c| c.dtype.clone()).collect();
 
-        // Create builder with registry reference
-        let mut builder = DataFrameBuilder::new(column_names, column_types, estimated_records)
+        // Create builder with registry reference, using accurate capacity from pass 1
+        let mut builder = DataFrameBuilder::new(column_names, column_types, capacity)
             .with_registry(&registry);
 
         // Track which columns have been updated for the current timestamp
@@ -182,12 +190,11 @@ impl WpilogConverter {
                 None => continue, // Skip this entry
             };
 
-            // Find the column index
-            let column_index = schema
-                .columns()
-                .iter()
-                .position(|c| c.entry_id == record.entry)
-                .unwrap();
+            // Find the column index (O(1) lookup via HashMap)
+            let column_index = match schema.column_index_by_entry(record.entry) {
+                Some(idx) => idx,
+                None => continue,
+            };
 
             // If this is a new timestamp, flush the previous row
             if let Some(ts) = current_timestamp {
@@ -212,6 +219,108 @@ impl WpilogConverter {
 
         // Build the DataFrame
         builder.build()
+    }
+
+    /// Second pass (batched): accumulates data and calls `on_batch` for each chunk of rows.
+    /// Memory is bounded to one batch at a time.
+    pub fn accumulate_data_batched<F>(
+        reader: DataLogReader,
+        schema: &WpilogSchema,
+        registry: StructRegistry,
+        unique_ts_count: usize,
+        rows_per_batch: usize,
+        on_batch: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(DataFrame) -> Result<()>,
+    {
+        let deserializer = StructDeserializer::new(&registry);
+
+        let column_names: Vec<String> = schema.columns().iter().map(|c| c.name.clone()).collect();
+        let column_types: Vec<PolarsDataType> =
+            schema.columns().iter().map(|c| c.dtype.clone()).collect();
+
+        let batch_capacity = rows_per_batch.min(unique_ts_count);
+        let mut builder = DataFrameBuilder::new(
+            column_names.clone(),
+            column_types.clone(),
+            batch_capacity,
+        )
+        .with_registry(&registry);
+
+        let mut current_timestamp: Option<i64> = None;
+        let mut current_values: Vec<Option<PolarsValue>> = vec![None; schema.num_columns()];
+        let mut finished_entries = std::collections::HashSet::new();
+        let mut rows_in_batch: usize = 0;
+
+        for record_result in reader.records()? {
+            let record = record_result?;
+
+            if record.is_control() {
+                if record.is_finish() {
+                    let entry_id = record.get_finish_entry()?;
+                    finished_entries.insert(entry_id);
+                }
+                continue;
+            }
+
+            if finished_entries.contains(&record.entry) {
+                continue;
+            }
+
+            let column_info = match schema.get_column_by_entry(record.entry) {
+                Some(info) => info,
+                None => continue,
+            };
+
+            let column_index = match schema.column_index_by_entry(record.entry) {
+                Some(idx) => idx,
+                None => continue,
+            };
+
+            // If this is a new timestamp, flush the previous row
+            if let Some(ts) = current_timestamp {
+                if ts != record.timestamp as i64 {
+                    builder.push_row(ts, &current_values);
+                    rows_in_batch += 1;
+                    current_values = vec![None; schema.num_columns()];
+                    current_timestamp = Some(record.timestamp as i64);
+
+                    // Check if we've accumulated enough rows for a batch
+                    if rows_in_batch >= rows_per_batch {
+                        let df = builder.build()?;
+                        on_batch(df)?;
+                        // Reset builder for next batch
+                        builder = DataFrameBuilder::new(
+                            column_names.clone(),
+                            column_types.clone(),
+                            batch_capacity,
+                        )
+                        .with_registry(&registry);
+                        rows_in_batch = 0;
+                    }
+                }
+            } else {
+                current_timestamp = Some(record.timestamp as i64);
+            }
+
+            let value = Self::parse_record_value(&record, &column_info.dtype, &deserializer)?;
+            current_values[column_index] = Some(value);
+        }
+
+        // Flush the last row
+        if let Some(ts) = current_timestamp {
+            builder.push_row(ts, &current_values);
+            rows_in_batch += 1;
+        }
+
+        // Flush remaining batch
+        if rows_in_batch > 0 {
+            let df = builder.build()?;
+            on_batch(df)?;
+        }
+
+        Ok(())
     }
 
     /// Parses a data record value based on its type.
@@ -328,5 +437,33 @@ mod tests {
         let col_names = df.get_column_names();
         assert!(col_names.iter().any(|s| s.as_str() == "timestamp"));
         assert!(col_names.iter().any(|s| s.as_str() == "test"));
+    }
+
+    #[test]
+    fn test_converter_batched() {
+        let data = create_test_wpilog();
+        let reader = DataLogReader::new(&data);
+        let (registry, schema, unique_ts_count) =
+            WpilogConverter::build_registry_and_schema(&reader).unwrap();
+
+        assert_eq!(unique_ts_count, 1);
+
+        let mut batches = Vec::new();
+        WpilogConverter::accumulate_data_batched(
+            reader,
+            &schema,
+            registry,
+            unique_ts_count,
+            1, // batch size of 1 to force flush
+            &mut |df| {
+                batches.push(df);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].height(), 1);
+        assert_eq!(batches[0].width(), 2); // timestamp + test
     }
 }

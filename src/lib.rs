@@ -133,6 +133,52 @@ impl WpilogParser {
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
         WpilogConverter::from_bytes(&mmap)
     }
+
+    /// Processes a WPILog file in batches, calling `on_batch` for each chunk.
+    ///
+    /// Returns the Polars `Schema` (from pass 1) so the caller can initialize
+    /// writers before the first batch arrives (or lazily on the first callback).
+    ///
+    /// Memory is bounded to one batch at a time, making this suitable for
+    /// very large files that would otherwise OOM.
+    pub fn process_file_batched<P, F>(
+        path: P,
+        rows_per_batch: usize,
+        mut on_batch: F,
+    ) -> Result<polars::prelude::Schema>
+    where
+        P: AsRef<Path>,
+        F: FnMut(DataFrame) -> Result<()>,
+    {
+        use datalog::DataLogReader;
+
+        let file = File::open(path)?;
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let reader = DataLogReader::new(&mmap);
+
+        if !reader.is_valid() {
+            return Err(WpilogError::InvalidFormat(
+                "Invalid WPILog file header".to_string(),
+            ));
+        }
+
+        // Pass 1: schema + struct registry + timestamp count
+        let (registry, wpilog_schema, unique_ts_count) =
+            WpilogConverter::build_registry_and_schema(&reader)?;
+        let polars_schema = wpilog_schema.to_polars_schema();
+
+        // Pass 2: iterate records in batches
+        WpilogConverter::accumulate_data_batched(
+            reader,
+            &wpilog_schema,
+            registry,
+            unique_ts_count,
+            rows_per_batch,
+            &mut on_batch,
+        )?;
+
+        Ok(polars_schema)
+    }
 }
 
 /// Infers the schema of a WPILog file without parsing all the data.
