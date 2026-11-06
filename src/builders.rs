@@ -204,13 +204,18 @@ impl<'a> ColumnBuilder<'a> {
                 }
             }
             PolarsDataType::StructArray(ref struct_name) => {
-                // Convert struct array values to Polars List(Struct). Each
-                // row's array is small and fully present (never individually
-                // sparse within itself), so it's built with one columnar
-                // call to build_struct_series per row; only the outer
-                // per-row Series are collected into the final List column.
+                // Convert struct array values to Polars List(Struct).
+                //
+                // Every row's array elements are flattened into one big
+                // sequence first, so the whole column's struct data is
+                // built with a SINGLE columnar build_struct_series call
+                // (one registry lookup, one pass per leaf field) instead of
+                // one call per row. The per-row List entries are then just
+                // cheap slices of that one flat Series -- no per-row
+                // allocation or StructChunked construction.
                 if let Some(reg) = registry {
                     let converter = PolarsConverter::new(reg);
+                    let struct_dtype = converter.schema_to_dtype(struct_name)?;
 
                     // Collect struct array values, preserving None for sparse data
                     let struct_array_values: Vec<Option<Vec<crate::struct_support::StructValue>>> =
@@ -224,32 +229,42 @@ impl<'a> ColumnBuilder<'a> {
 
                     if struct_array_values.is_empty() {
                         // Return empty list series
-                        let struct_dtype = converter.schema_to_dtype(struct_name)?;
                         let list_dtype = DataType::List(Box::new(struct_dtype));
                         return Ok(Series::new_empty(self.name.as_str().into(), &list_dtype));
                     }
 
-                    // Convert to List(Struct) series
-                    let mut list_series_vec = Vec::new();
-                    for opt_structs in struct_array_values {
-                        let series = match opt_structs {
-                            Some(structs) if !structs.is_empty() => {
-                                let rows: Vec<Option<&crate::struct_support::StructValue>> =
-                                    structs.iter().map(Some).collect();
-                                build_struct_series(reg, struct_name, &rows, "")?
-                            }
-                            _ => {
-                                // Empty or null array
-                                let struct_dtype = converter.schema_to_dtype(struct_name)?;
-                                Series::new_empty("".into(), &struct_dtype)
-                            }
-                        };
-                        list_series_vec.push(series);
+                    let total_elements: usize = struct_array_values
+                        .iter()
+                        .map(|opt| opt.as_ref().map(Vec::len).unwrap_or(0))
+                        .sum();
+                    let mut flat_rows: Vec<Option<&crate::struct_support::StructValue>> =
+                        Vec::with_capacity(total_elements);
+                    for opt in &struct_array_values {
+                        if let Some(structs) = opt {
+                            flat_rows.extend(structs.iter().map(Some));
+                        }
+                    }
+                    let flat_series = build_struct_series(reg, struct_name, &flat_rows, "")?;
+
+                    let mut list_builder = polars::chunked_array::builder::get_list_builder(
+                        &struct_dtype,
+                        total_elements,
+                        struct_array_values.len(),
+                        self.name.as_str().into(),
+                    );
+
+                    // Sparse/missing rows get an empty list, matching this
+                    // column's prior (pre-flattening) behavior, not a null
+                    // entry.
+                    let mut offset: i64 = 0;
+                    for opt in &struct_array_values {
+                        let len = opt.as_ref().map(Vec::len).unwrap_or(0);
+                        let row_series = flat_series.slice(offset, len);
+                        list_builder.append_series(&row_series)?;
+                        offset += len as i64;
                     }
 
-                    // Create a List series from the struct series
-                    let list_series = Series::new(self.name.as_str().into(), list_series_vec);
-                    Ok(list_series)
+                    Ok(list_builder.finish().into_series())
                 } else {
                     // Fallback: convert to hex strings if no registry available
                     Err(WpilogError::SchemaError(
