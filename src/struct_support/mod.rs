@@ -11,6 +11,6 @@ pub mod types;
 
 pub use deserializer::{FieldValue, StructDeserializer, StructValue};
 pub use parser::SchemaParser;
-pub use polars_converter::PolarsConverter;
+pub use polars_converter::{build_struct_series, PolarsConverter};
 pub use registry::StructRegistry;
 pub use types::*;

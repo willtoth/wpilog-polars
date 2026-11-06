@@ -66,346 +66,197 @@ impl<'a> PolarsConverter<'a> {
         }
     }
 
-    /// Convert a StructValue to a Polars StructChunked (single value).
-    pub fn value_to_series(&self, value: &StructValue) -> Result<Series> {
-        let schema = self.registry.get(&value.struct_name).ok_or_else(|| {
-            WpilogError::SchemaError(format!(
-                "Struct '{}' not found in registry",
-                value.struct_name
-            ))
-        })?;
+}
 
-        let mut series_vec = Vec::new();
+/// Builds a Polars `Series` for a struct-typed column directly from the
+/// deserialized rows, without ever materializing a one-row `Series` per
+/// field per row.
+///
+/// `rows` holds one entry per output row: `None` for a row where this
+/// column wasn't updated (sparse data), `Some(&StructValue)` otherwise. For
+/// every leaf (primitive) field we collect a single `Vec<Option<T>>` across
+/// *all* rows and build its `Series` once; nested struct fields recurse the
+/// same way. This is what makes the conversion columnar: the old
+/// implementation built a length-1 `Series` per field per row and then
+/// `Series::append`-ed them together, which is O(rows) allocations instead
+/// of O(1).
+pub fn build_struct_series(
+    registry: &StructRegistry,
+    struct_name: &str,
+    rows: &[Option<&StructValue>],
+    name: &str,
+) -> Result<Series> {
+    let schema = registry.get(struct_name).ok_or_else(|| {
+        WpilogError::SchemaError(format!("Struct '{}' not found in registry", struct_name))
+    })?;
 
-        for field in &schema.fields {
-            let field_name = match field {
-                StructField::Standard(f) => &f.name,
-                StructField::BitField(f) => &f.name,
-            };
-
-            let field_value = value.fields.get(field_name).ok_or_else(|| {
-                WpilogError::ParseError(format!("Field '{}' not found in struct value", field_name))
-            })?;
-
-            let series = self.field_value_to_series(field_name, field_value)?;
-            series_vec.push(series);
-        }
-
-        // Create a StructChunked with a single row
-        // The second parameter should be the length of the series (number of rows), not number of fields
-        let len = series_vec.first().map(|s| s.len()).unwrap_or(0);
-        let series_refs: Vec<&Series> = series_vec.iter().collect();
-        let struct_chunked =
-            StructChunked::from_series(PlSmallStr::from(""), len, series_refs.into_iter())?;
-
-        Ok(struct_chunked.into_series())
+    if rows.is_empty() {
+        let dtype = PolarsConverter::new(registry).schema_to_dtype(struct_name)?;
+        return Ok(Series::new_empty(name.into(), &dtype));
     }
 
-    /// Convert a FieldValue to a Polars Series (single value).
-    fn field_value_to_series(&self, name: &str, value: &FieldValue) -> Result<Series> {
-        let series = match value {
-            FieldValue::Bool(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::Char(v) => {
-                let val = *v as u8;
-                UInt8Chunked::from_slice(name.into(), &[val]).into_series()
-            }
-            FieldValue::Int8(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::Int16(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::Int32(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::Int64(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::UInt8(v) => UInt8Chunked::from_slice(name.into(), &[*v]).into_series(),
-            FieldValue::UInt16(v) => UInt16Chunked::from_slice(name.into(), &[*v]).into_series(),
-            FieldValue::UInt32(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::UInt64(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::Float32(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::Float64(v) => Series::new(name.into(), [*v].as_slice()),
-            FieldValue::Array(values) => self.array_to_series(name, values)?,
-            FieldValue::Struct(nested) => self.value_to_series(nested)?.with_name(name.into()),
-        };
+    let len = rows.len();
+    let mut field_series: Vec<Series> = Vec::with_capacity(schema.fields.len());
 
-        Ok(series)
-    }
-
-    /// Convert an array of FieldValues to a Polars Series with Array dtype.
-    fn array_to_series(&self, name: &str, values: &[FieldValue]) -> Result<Series> {
-        if values.is_empty() {
-            return Err(WpilogError::ParseError("Empty array".to_string()));
-        }
-
-        // Determine the element type from the first value
-        let elem_series = match &values[0] {
-            FieldValue::Bool(_) => {
-                let vals: Vec<bool> = values
+    for (index, field) in schema.fields.iter().enumerate() {
+        let series = match field {
+            StructField::BitField(bf) => {
+                // Bit-fields always deserialize to FieldValue::Int64.
+                let col: Vec<Option<i64>> = rows
                     .iter()
-                    .map(|v| match v {
-                        FieldValue::Bool(b) => *b,
-                        _ => panic!("Inconsistent array types"),
+                    .map(|row| {
+                        row.map(|sv| match &sv.fields[index] {
+                            FieldValue::Int64(v) => *v,
+                            _ => unreachable!("bit-field must deserialize to Int64"),
+                        })
                     })
                     .collect();
-                Series::new("".into(), vals.as_slice())
+                Int64Chunked::from_iter_options(bf.name.as_str().into(), col.into_iter())
+                    .into_series()
             }
-            FieldValue::Int8(_) => {
-                let vals: Vec<i8> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::Int8(i) => *i,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                Series::new("".into(), vals.as_slice())
-            }
-            FieldValue::Int16(_) => {
-                let vals: Vec<i16> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::Int16(i) => *i,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                Series::new("".into(), vals.as_slice())
-            }
-            FieldValue::Int32(_) => {
-                let vals: Vec<i32> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::Int32(i) => *i,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                Series::new("".into(), vals.as_slice())
-            }
-            FieldValue::Int64(_) => {
-                let vals: Vec<i64> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::Int64(i) => *i,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                Series::new("".into(), vals.as_slice())
-            }
-            FieldValue::UInt8(_) => {
-                let vals: Vec<u8> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::UInt8(i) => *i,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                UInt8Chunked::from_slice("".into(), &vals).into_series()
-            }
-            FieldValue::UInt16(_) => {
-                let vals: Vec<u16> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::UInt16(i) => *i,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                UInt16Chunked::from_slice("".into(), &vals).into_series()
-            }
-            FieldValue::UInt32(_) => {
-                let vals: Vec<u32> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::UInt32(i) => *i,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                Series::new("".into(), vals.as_slice())
-            }
-            FieldValue::UInt64(_) => {
-                let vals: Vec<u64> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::UInt64(i) => *i,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                Series::new("".into(), vals.as_slice())
-            }
-            FieldValue::Float32(_) => {
-                let vals: Vec<f32> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::Float32(f) => *f,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                Series::new("".into(), vals.as_slice())
-            }
-            FieldValue::Float64(_) => {
-                let vals: Vec<f64> = values
-                    .iter()
-                    .map(|v| match v {
-                        FieldValue::Float64(f) => *f,
-                        _ => panic!("Inconsistent array types"),
-                    })
-                    .collect();
-                Series::new("".into(), vals.as_slice())
-            }
-            FieldValue::Struct(_) => {
-                return Err(WpilogError::ParseError(
-                    "Arrays of structs not yet supported in Polars conversion".to_string(),
-                ));
-            }
-            _ => {
-                return Err(WpilogError::ParseError(
-                    "Unsupported array element type".to_string(),
-                ));
+            StructField::Standard(sf) => {
+                build_field_series(registry, &sf.field_type, &sf.name, index, rows)?
             }
         };
-
-        // Convert to a List (single row containing the list)
-        // Wrap the series in a list
-        let list_series = Series::new(name.into(), &[elem_series]);
-        Ok(list_series)
+        field_series.push(series);
     }
 
-    /// Convert multiple struct values to a Polars Series (multiple rows).
-    pub fn values_to_series(&self, struct_name: &str, values: &[StructValue]) -> Result<Series> {
-        if values.is_empty() {
-            // Return an empty struct series
-            let dtype = self.schema_to_dtype(struct_name)?;
-            return Ok(Series::new_empty(PlSmallStr::from(""), &dtype));
-        }
+    let series_refs: Vec<&Series> = field_series.iter().collect();
+    let struct_chunked = StructChunked::from_series(PlSmallStr::from(name), len, series_refs.into_iter())?;
+    Ok(struct_chunked.into_series())
+}
 
-        let schema = self.registry.get(struct_name).ok_or_else(|| {
-            WpilogError::SchemaError(format!("Struct '{}' not found in registry", struct_name))
-        })?;
-
-        // Collect all values for each field
-        let mut field_series_vec = Vec::new();
-
-        for field in &schema.fields {
-            let field_name = match field {
-                StructField::Standard(f) => &f.name,
-                StructField::BitField(f) => &f.name,
-            };
-
-            // Collect values for this field from all struct values
-            let mut series_vec = Vec::new();
-            for value in values {
-                let field_value = value.fields.get(field_name).ok_or_else(|| {
-                    WpilogError::ParseError(format!(
-                        "Field '{}' not found in struct value",
-                        field_name
-                    ))
-                })?;
-
-                let series = self.field_value_to_series(field_name, field_value)?;
-                series_vec.push(series);
-            }
-
-            // Concatenate all series for this field
-            let concatenated = if series_vec.len() == 1 {
-                series_vec.into_iter().next().unwrap()
-            } else {
-                // Concatenate series vertically using append
-                let mut base = series_vec[0].clone();
-                for s in &series_vec[1..] {
-                    base.append(s)?;
-                }
-                base
-            };
-
-            field_series_vec.push(concatenated);
-        }
-
-        // Create a StructChunked from the field series
-        // The second parameter should be the length of the series (number of rows), not number of fields
-        let len = field_series_vec.first().map(|s| s.len()).unwrap_or(0);
-        let series_refs: Vec<&Series> = field_series_vec.iter().collect();
-        let struct_chunked =
-            StructChunked::from_series(PlSmallStr::from(""), len, series_refs.into_iter())?;
-
-        Ok(struct_chunked.into_series())
+/// Builds the `Series` for one standard (non-bitfield) struct field across
+/// all rows. `field_index` is this field's position in the struct's
+/// schema, matching the position of its value in every `StructValue.fields`.
+fn build_field_series(
+    registry: &StructRegistry,
+    field_type: &FieldType,
+    field_name: &str,
+    field_index: usize,
+    rows: &[Option<&StructValue>],
+) -> Result<Series> {
+    macro_rules! primitive_column {
+        ($chunked:ty, $variant:ident) => {{
+            let col: Vec<Option<_>> = rows
+                .iter()
+                .map(|row| {
+                    row.map(|sv| match &sv.fields[field_index] {
+                        FieldValue::$variant(v) => *v,
+                        _ => unreachable!("field/schema type mismatch"),
+                    })
+                })
+                .collect();
+            <$chunked>::from_iter_options(field_name.into(), col.into_iter()).into_series()
+        }};
     }
 
-    /// Convert a slice of optional struct values to a Polars Series.
-    /// This preserves null values for sparse data.
-    pub fn optional_values_to_series(
-        &self,
-        struct_name: &str,
-        values: &[Option<StructValue>],
-    ) -> Result<Series> {
-        if values.is_empty() {
-            // Return an empty struct series
-            let dtype = self.schema_to_dtype(struct_name)?;
-            return Ok(Series::new_empty(PlSmallStr::from(""), &dtype));
+    let series = match field_type {
+        FieldType::Bool => primitive_column!(BooleanChunked, Bool),
+        FieldType::Char => {
+            let col: Vec<Option<u8>> = rows
+                .iter()
+                .map(|row| {
+                    row.map(|sv| match &sv.fields[field_index] {
+                        FieldValue::Char(c) => *c as u8,
+                        _ => unreachable!("field/schema type mismatch"),
+                    })
+                })
+                .collect();
+            UInt8Chunked::from_iter_options(field_name.into(), col.into_iter()).into_series()
         }
-
-        let schema = self.registry.get(struct_name).ok_or_else(|| {
-            WpilogError::SchemaError(format!("Struct '{}' not found in registry", struct_name))
-        })?;
-
-        // Collect all values for each field, preserving nulls
-        let mut field_series_vec = Vec::new();
-
-        for field in &schema.fields {
-            let field_name = match field {
-                StructField::Standard(f) => &f.name,
-                StructField::BitField(f) => &f.name,
-            };
-
-            // Collect values for this field from all struct values, with nulls
-            let mut series_vec = Vec::new();
-            for opt_value in values {
-                let series = match opt_value {
-                    Some(value) => {
-                        let field_value = value.fields.get(field_name).ok_or_else(|| {
-                            WpilogError::ParseError(format!(
-                                "Field '{}' not found in struct value",
-                                field_name
-                            ))
-                        })?;
-                        self.field_value_to_series(field_name, field_value)?
-                    }
-                    None => {
-                        // Create a null value for this field
-                        self.create_null_field_series(field_name, field)?
-                    }
-                };
-                series_vec.push(series);
-            }
-
-            // Concatenate all series for this field
-            let concatenated = if series_vec.len() == 1 {
-                series_vec.into_iter().next().unwrap()
-            } else {
-                // Concatenate series vertically using append
-                let mut base = series_vec[0].clone();
-                for s in &series_vec[1..] {
-                    base.append(s)?;
-                }
-                base
-            };
-
-            field_series_vec.push(concatenated);
+        FieldType::Int8 => primitive_column!(Int8Chunked, Int8),
+        FieldType::Int16 => primitive_column!(Int16Chunked, Int16),
+        FieldType::Int32 => primitive_column!(Int32Chunked, Int32),
+        FieldType::Int64 => primitive_column!(Int64Chunked, Int64),
+        FieldType::UInt8 => primitive_column!(UInt8Chunked, UInt8),
+        FieldType::UInt16 => primitive_column!(UInt16Chunked, UInt16),
+        FieldType::UInt32 => primitive_column!(UInt32Chunked, UInt32),
+        FieldType::UInt64 => primitive_column!(UInt64Chunked, UInt64),
+        FieldType::Float32 => primitive_column!(Float32Chunked, Float32),
+        FieldType::Float64 => primitive_column!(Float64Chunked, Float64),
+        FieldType::Struct(nested_name) => {
+            let nested_rows: Vec<Option<&StructValue>> = rows
+                .iter()
+                .map(|row| {
+                    row.map(|sv| match &sv.fields[field_index] {
+                        FieldValue::Struct(nested) => nested.as_ref(),
+                        _ => unreachable!("field/schema type mismatch"),
+                    })
+                })
+                .collect();
+            build_struct_series(registry, nested_name, &nested_rows, field_name)?
         }
+        FieldType::Array { .. } => {
+            // Each row owns its own small, fixed-length array, so unlike the
+            // primitive/struct cases there's no single global Vec<T> to
+            // collect into. Instead build one inner Series per row (cheap:
+            // array lengths here are small, schema-fixed sizes, not the
+            // file's row count) and assemble them into a List column in one
+            // shot, with no intermediate per-row "list of 1" + append.
+            let col: Vec<Option<Series>> = rows
+                .iter()
+                .map(|row| {
+                    row.map(|sv| match &sv.fields[field_index] {
+                        FieldValue::Array(elems) => array_elements_to_series("", elems),
+                        _ => unreachable!("field/schema type mismatch"),
+                    })
+                    .transpose()
+                })
+                .collect::<Result<_>>()?;
+            Series::new(field_name.into(), col)
+        }
+    };
 
-        // Create a StructChunked from the field series
-        let len = field_series_vec.first().map(|s| s.len()).unwrap_or(0);
-        let series_refs: Vec<&Series> = field_series_vec.iter().collect();
-        let struct_chunked =
-            StructChunked::from_series(PlSmallStr::from(""), len, series_refs.into_iter())?;
+    Ok(series)
+}
 
-        Ok(struct_chunked.into_series())
+/// Converts one row's worth of array elements (a fixed-size array field
+/// within a struct) into a flat Series, e.g. `double values[4]` -> a
+/// length-4 Float64 Series.
+fn array_elements_to_series(name: &str, elems: &[FieldValue]) -> Result<Series> {
+    if elems.is_empty() {
+        return Err(WpilogError::ParseError("Empty array".to_string()));
     }
 
-    /// Create a null value series for a field
-    fn create_null_field_series(&self, name: &str, field: &StructField) -> Result<Series> {
-        match field {
-            StructField::Standard(std_field) => {
-                let dtype = self.field_type_to_dtype(&std_field.field_type)?;
-                Ok(Series::full_null(name.into(), 1, &dtype))
-            }
-            StructField::BitField(_) => {
-                // Bit-fields are represented as Int64
-                Ok(Series::full_null(name.into(), 1, &DataType::Int64))
-            }
-        }
+    macro_rules! primitive_elems {
+        ($chunked:ty, $variant:ident) => {{
+            let vals: Vec<_> = elems
+                .iter()
+                .map(|v| match v {
+                    FieldValue::$variant(x) => *x,
+                    _ => panic!("Inconsistent array types"),
+                })
+                .collect();
+            <$chunked>::from_iter_values(name.into(), vals.into_iter()).into_series()
+        }};
     }
+
+    let series = match &elems[0] {
+        FieldValue::Bool(_) => primitive_elems!(BooleanChunked, Bool),
+        FieldValue::Int8(_) => primitive_elems!(Int8Chunked, Int8),
+        FieldValue::Int16(_) => primitive_elems!(Int16Chunked, Int16),
+        FieldValue::Int32(_) => primitive_elems!(Int32Chunked, Int32),
+        FieldValue::Int64(_) => primitive_elems!(Int64Chunked, Int64),
+        FieldValue::UInt8(_) => primitive_elems!(UInt8Chunked, UInt8),
+        FieldValue::UInt16(_) => primitive_elems!(UInt16Chunked, UInt16),
+        FieldValue::UInt32(_) => primitive_elems!(UInt32Chunked, UInt32),
+        FieldValue::UInt64(_) => primitive_elems!(UInt64Chunked, UInt64),
+        FieldValue::Float32(_) => primitive_elems!(Float32Chunked, Float32),
+        FieldValue::Float64(_) => primitive_elems!(Float64Chunked, Float64),
+        FieldValue::Struct(_) => {
+            return Err(WpilogError::ParseError(
+                "Arrays of structs not yet supported in Polars conversion".to_string(),
+            ));
+        }
+        _ => {
+            return Err(WpilogError::ParseError(
+                "Unsupported array element type".to_string(),
+            ));
+        }
+    };
+
+    Ok(series)
 }
 
 #[cfg(test)]
@@ -444,7 +295,6 @@ mod tests {
             .unwrap();
 
         let deserializer = StructDeserializer::new(&registry);
-        let converter = PolarsConverter::new(&registry);
 
         // Create binary data: x=1.5, y=2.5
         let mut data = vec![0u8; 16];
@@ -452,7 +302,7 @@ mod tests {
         LittleEndian::write_f64(&mut data[8..16], 2.5);
 
         let value = deserializer.deserialize("Translation2d", &data).unwrap();
-        let series = converter.value_to_series(&value).unwrap();
+        let series = build_struct_series(&registry, "Translation2d", &[Some(&value)], "").unwrap();
 
         assert_eq!(series.len(), 1);
         assert_eq!(
@@ -472,7 +322,6 @@ mod tests {
             .unwrap();
 
         let deserializer = StructDeserializer::new(&registry);
-        let converter = PolarsConverter::new(&registry);
 
         // Create two struct values
         let mut data1 = vec![0u8; 16];
@@ -485,9 +334,13 @@ mod tests {
         LittleEndian::write_f64(&mut data2[8..16], 4.0);
         let value2 = deserializer.deserialize("Translation2d", &data2).unwrap();
 
-        let series = converter
-            .values_to_series("Translation2d", &[value1, value2])
-            .unwrap();
+        let series = build_struct_series(
+            &registry,
+            "Translation2d",
+            &[Some(&value1), Some(&value2)],
+            "",
+        )
+        .unwrap();
 
         assert_eq!(series.len(), 2);
     }
@@ -501,7 +354,6 @@ mod tests {
             .unwrap();
 
         let deserializer = StructDeserializer::new(&registry);
-        let converter = PolarsConverter::new(&registry);
 
         // Create struct values with some None values
         let mut data1 = vec![0u8; 16];
@@ -514,12 +366,10 @@ mod tests {
         LittleEndian::write_f64(&mut data2[8..16], 4.0);
         let value2 = deserializer.deserialize("Point", &data2).unwrap();
 
-        // Create optional values: Some, None, Some
-        let optional_values = vec![Some(value1), None, Some(value2)];
+        // Create optional rows: Some, None, Some
+        let rows = [Some(&value1), None, Some(&value2)];
 
-        let series = converter
-            .optional_values_to_series("Point", &optional_values)
-            .unwrap();
+        let series = build_struct_series(&registry, "Point", &rows, "").unwrap();
 
         assert_eq!(series.len(), 3);
 
@@ -551,7 +401,6 @@ mod tests {
             .unwrap();
 
         let deserializer = StructDeserializer::new(&registry);
-        let converter = PolarsConverter::new(&registry);
 
         // Create two arrays of structs
         // Array 1: [(1.0, 2.0), (3.0, 4.0)]
@@ -576,8 +425,10 @@ mod tests {
         let array2 = vec![value2_1];
 
         // Convert each array to a series
-        let series1 = converter.values_to_series("Velocity", &array1).unwrap();
-        let series2 = converter.values_to_series("Velocity", &array2).unwrap();
+        let rows1: Vec<Option<&StructValue>> = array1.iter().map(Some).collect();
+        let rows2: Vec<Option<&StructValue>> = array2.iter().map(Some).collect();
+        let series1 = build_struct_series(&registry, "Velocity", &rows1, "").unwrap();
+        let series2 = build_struct_series(&registry, "Velocity", &rows2, "").unwrap();
 
         // Create a List series from these
         let list_series = Series::new("velocities".into(), vec![series1, series2]);
@@ -635,7 +486,6 @@ mod tests {
             .unwrap();
 
         let deserializer = StructDeserializer::new(&registry);
-        let converter = PolarsConverter::new(&registry);
 
         // Create struct array with nested structs
         let mut data1 = vec![0u8; 24];
@@ -650,9 +500,13 @@ mod tests {
         LittleEndian::write_f64(&mut data2[16..24], 1.5); // rotation
         let value2 = deserializer.deserialize("Pose", &data2).unwrap();
 
-        let series = converter
-            .values_to_series("Pose", &[value1, value2])
-            .unwrap();
+        let series = build_struct_series(
+            &registry,
+            "Pose",
+            &[Some(&value1), Some(&value2)],
+            "",
+        )
+        .unwrap();
 
         assert_eq!(series.len(), 2);
 

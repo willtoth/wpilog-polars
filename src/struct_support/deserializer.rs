@@ -2,7 +2,6 @@
 
 use byteorder::{ByteOrder, LittleEndian};
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use super::registry::StructRegistry;
 use super::types::*;
@@ -63,20 +62,19 @@ impl<'a> StructDeserializer<'a> {
             )));
         }
 
-        // Pre-allocate HashMap with exact capacity to avoid reallocations
-        let mut fields = HashMap::with_capacity(schema.fields.len());
+        // Fields are stored positionally, in schema order, instead of in a
+        // HashMap: this avoids hashing and cloning a field-name String on
+        // every single record deserialized, which dominated struct-parsing
+        // cost. Lookups by name (see `StructValue::get`) resolve the index
+        // against the schema and are only used off the hot path.
+        let mut fields = Vec::with_capacity(schema.fields.len());
 
         for field in &schema.fields {
-            match field {
-                StructField::Standard(std_field) => {
-                    let value = self.deserialize_standard_field(std_field, data)?;
-                    fields.insert(std_field.name.clone(), value);
-                }
-                StructField::BitField(bitfield) => {
-                    let value = self.deserialize_bitfield(bitfield, data)?;
-                    fields.insert(bitfield.name.clone(), value);
-                }
-            }
+            let value = match field {
+                StructField::Standard(std_field) => self.deserialize_standard_field(std_field, data)?,
+                StructField::BitField(bitfield) => self.deserialize_bitfield(bitfield, data)?,
+            };
+            fields.push(value);
         }
 
         Ok(StructValue {
@@ -278,10 +276,27 @@ impl IntegerType {
 }
 
 /// A deserialized struct value.
+///
+/// Fields are stored positionally in the same order as the struct's schema
+/// (`StructSchema::fields`), not by name, to avoid a HashMap allocation and
+/// per-field String hashing/cloning on every record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructValue {
     pub struct_name: String,
-    pub fields: HashMap<String, FieldValue>,
+    pub fields: Vec<FieldValue>,
+}
+
+impl StructValue {
+    /// Looks up a field's value by name against the struct's schema.
+    /// This is an O(field count) scan intended for tests/diagnostics; the
+    /// hot accumulation path indexes `fields` positionally instead.
+    pub fn get<'a>(&'a self, schema: &StructSchema, name: &str) -> Option<&'a FieldValue> {
+        let index = schema.fields.iter().position(|f| match f {
+            StructField::Standard(sf) => sf.name == name,
+            StructField::BitField(bf) => bf.name == name,
+        })?;
+        self.fields.get(index)
+    }
 }
 
 /// A field value (primitive, array, or nested struct).
@@ -322,16 +337,17 @@ mod tests {
         LittleEndian::write_f64(&mut data[8..16], 2.5);
 
         let result = deserializer.deserialize("Translation2d", &data).unwrap();
+        let schema = registry.get("Translation2d").unwrap();
 
         assert_eq!(result.struct_name, "Translation2d");
         assert_eq!(result.fields.len(), 2);
 
-        match result.fields.get("x").unwrap() {
+        match result.get(schema, "x").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 1.5),
             _ => panic!("Expected Float64"),
         }
 
-        match result.fields.get("y").unwrap() {
+        match result.get(schema, "y").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 2.5),
             _ => panic!("Expected Float64"),
         }
@@ -354,23 +370,24 @@ mod tests {
         LittleEndian::write_f64(&mut data[7..15], 3.14);
 
         let result = deserializer.deserialize("Mixed", &data).unwrap();
+        let schema = registry.get("Mixed").unwrap();
 
-        match result.fields.get("a").unwrap() {
+        match result.get(schema, "a").unwrap() {
             FieldValue::Int8(v) => assert_eq!(*v, 10),
             _ => panic!("Expected Int8"),
         }
 
-        match result.fields.get("b").unwrap() {
+        match result.get(schema, "b").unwrap() {
             FieldValue::Int16(v) => assert_eq!(*v, 1000),
             _ => panic!("Expected Int16"),
         }
 
-        match result.fields.get("c").unwrap() {
+        match result.get(schema, "c").unwrap() {
             FieldValue::Int32(v) => assert_eq!(*v, 100000),
             _ => panic!("Expected Int32"),
         }
 
-        match result.fields.get("d").unwrap() {
+        match result.get(schema, "d").unwrap() {
             FieldValue::Float64(v) => assert!((v - 3.14).abs() < 1e-10),
             _ => panic!("Expected Float64"),
         }
@@ -393,8 +410,9 @@ mod tests {
         LittleEndian::write_f64(&mut data[24..32], 4.0);
 
         let result = deserializer.deserialize("Vector", &data).unwrap();
+        let schema = registry.get("Vector").unwrap();
 
-        match result.fields.get("values").unwrap() {
+        match result.get(schema, "values").unwrap() {
             FieldValue::Array(arr) => {
                 assert_eq!(arr.len(), 4);
                 for (i, val) in arr.iter().enumerate() {
@@ -422,13 +440,14 @@ mod tests {
         let data = vec![0xA5u8];
 
         let result = deserializer.deserialize("Packed", &data).unwrap();
+        let schema = registry.get("Packed").unwrap();
 
-        match result.fields.get("a").unwrap() {
+        match result.get(schema, "a").unwrap() {
             FieldValue::Int64(v) => assert_eq!(*v, 5),
             _ => panic!("Expected Int64"),
         }
 
-        match result.fields.get("b").unwrap() {
+        match result.get(schema, "b").unwrap() {
             FieldValue::Int64(v) => assert_eq!(*v, 10),
             _ => panic!("Expected Int64"),
         }
@@ -460,17 +479,19 @@ mod tests {
         LittleEndian::write_f64(&mut data[16..24], 3.14);
 
         let result = deserializer.deserialize("Pose2d", &data).unwrap();
+        let schema = registry.get("Pose2d").unwrap();
+        let inner_schema = registry.get("Translation2d").unwrap();
 
-        match result.fields.get("translation").unwrap() {
+        match result.get(schema, "translation").unwrap() {
             FieldValue::Struct(nested) => {
                 assert_eq!(nested.struct_name, "Translation2d");
 
-                match nested.fields.get("x").unwrap() {
+                match nested.get(inner_schema, "x").unwrap() {
                     FieldValue::Float64(v) => assert_eq!(*v, 1.0),
                     _ => panic!("Expected Float64"),
                 }
 
-                match nested.fields.get("y").unwrap() {
+                match nested.get(inner_schema, "y").unwrap() {
                     FieldValue::Float64(v) => assert_eq!(*v, 2.0),
                     _ => panic!("Expected Float64"),
                 }
@@ -478,7 +499,7 @@ mod tests {
             _ => panic!("Expected Struct"),
         }
 
-        match result.fields.get("rotation").unwrap() {
+        match result.get(schema, "rotation").unwrap() {
             FieldValue::Float64(v) => assert!((v - 3.14).abs() < 1e-10),
             _ => panic!("Expected Float64"),
         }
@@ -541,31 +562,31 @@ mod tests {
         assert_eq!(structs.len(), 3);
 
         // First point (1.0, 2.0)
-        match structs[0].fields.get("x").unwrap() {
+        match structs[0].get(schema, "x").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 1.0),
             _ => panic!("Expected Float64"),
         }
-        match structs[0].fields.get("y").unwrap() {
+        match structs[0].get(schema, "y").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 2.0),
             _ => panic!("Expected Float64"),
         }
 
         // Second point (3.0, 4.0)
-        match structs[1].fields.get("x").unwrap() {
+        match structs[1].get(schema, "x").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 3.0),
             _ => panic!("Expected Float64"),
         }
-        match structs[1].fields.get("y").unwrap() {
+        match structs[1].get(schema, "y").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 4.0),
             _ => panic!("Expected Float64"),
         }
 
         // Third point (5.0, 6.0)
-        match structs[2].fields.get("x").unwrap() {
+        match structs[2].get(schema, "x").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 5.0),
             _ => panic!("Expected Float64"),
         }
-        match structs[2].fields.get("y").unwrap() {
+        match structs[2].get(schema, "y").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 6.0),
             _ => panic!("Expected Float64"),
         }
@@ -609,6 +630,7 @@ mod tests {
 
         let deserializer = StructDeserializer::new(&registry);
         let schema = deserializer.registry().get("Velocity").unwrap();
+        let inner_schema = deserializer.registry().get("Vector2d").unwrap();
         let struct_size = schema.total_size;
         assert_eq!(struct_size, 24); // 2 doubles + 1 double = 24 bytes
 
@@ -638,13 +660,13 @@ mod tests {
         assert_eq!(structs.len(), 2);
 
         // Verify first velocity
-        match structs[0].fields.get("linear").unwrap() {
+        match structs[0].get(schema, "linear").unwrap() {
             FieldValue::Struct(nested) => {
-                match nested.fields.get("x").unwrap() {
+                match nested.get(inner_schema, "x").unwrap() {
                     FieldValue::Float64(v) => assert_eq!(*v, 1.0),
                     _ => panic!("Expected Float64"),
                 }
-                match nested.fields.get("y").unwrap() {
+                match nested.get(inner_schema, "y").unwrap() {
                     FieldValue::Float64(v) => assert_eq!(*v, 2.0),
                     _ => panic!("Expected Float64"),
                 }
@@ -653,7 +675,7 @@ mod tests {
         }
 
         // Verify second velocity angular component
-        match structs[1].fields.get("angular").unwrap() {
+        match structs[1].get(schema, "angular").unwrap() {
             FieldValue::Float64(v) => assert_eq!(*v, 1.5),
             _ => panic!("Expected Float64"),
         }
