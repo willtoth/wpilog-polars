@@ -281,6 +281,9 @@ fn schema_command(input: PathBuf, verbose: bool) -> Result<()> {
                 wpilog_polars::types::PolarsDataType::Struct(name) => {
                     format!("Struct({})", name)
                 }
+                wpilog_polars::types::PolarsDataType::StructArray(name) => {
+                    format!("List(Struct({}))", name)
+                }
                 other => format!("{:?}", other.to_polars_dtype()),
             };
             println!("  {:30} {}", col.name, type_str);
