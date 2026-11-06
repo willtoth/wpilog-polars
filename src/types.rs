@@ -139,24 +139,29 @@ impl PolarsDataType {
 }
 
 /// A typed value used during data accumulation.
+///
+/// `String`/`StringArray` borrow from the underlying file buffer (`'a`)
+/// instead of always owning their data: most WPILog string records are
+/// valid UTF-8, so the common case is a zero-copy reslice of the mmap'd
+/// file, and only the rare invalid-UTF-8 fallback actually allocates.
 #[derive(Debug, Clone)]
-pub enum PolarsValue {
+pub enum PolarsValue<'a> {
     Float64(f64),
     Float32(f32),
     Int64(i64),
     Boolean(bool),
-    String(String),
+    String(std::borrow::Cow<'a, str>),
     BooleanArray(Vec<bool>),
     Int64Array(Vec<i64>),
     Float32Array(Vec<f32>),
     Float64Array(Vec<f64>),
-    StringArray(Vec<String>),
+    StringArray(Vec<std::borrow::Cow<'a, str>>),
     Struct(crate::struct_support::StructValue), // Store deserialized struct value
     StructArray(Vec<crate::struct_support::StructValue>), // Store array of deserialized structs
     Null,
 }
 
-impl PolarsValue {
+impl<'a> PolarsValue<'a> {
     /// Returns the PolarsDataType of this value.
     pub fn dtype(&self) -> PolarsDataType {
         match self {

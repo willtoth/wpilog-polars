@@ -143,8 +143,8 @@ impl WpilogConverter {
     }
 
     /// Second pass: accumulates data into a DataFrame.
-    fn accumulate_data(
-        reader: DataLogReader,
+    fn accumulate_data<'a>(
+        reader: DataLogReader<'a>,
         schema: &WpilogSchema,
         registry: StructRegistry,
         capacity: usize,
@@ -163,7 +163,7 @@ impl WpilogConverter {
 
         // Track which columns have been updated for the current timestamp
         let mut current_timestamp: Option<i64> = None;
-        let mut current_values: Vec<Option<PolarsValue>> = vec![None; schema.num_columns()];
+        let mut current_values: Vec<Option<PolarsValue<'a>>> = vec![None; schema.num_columns()];
         let mut finished_entries = std::collections::HashSet::new();
 
         for record_result in reader.records()? {
@@ -222,8 +222,8 @@ impl WpilogConverter {
 
     /// Second pass (batched): accumulates data and calls `on_batch` for each chunk of rows.
     /// Memory is bounded to one batch at a time.
-    pub fn accumulate_data_batched<F>(
-        reader: DataLogReader,
+    pub fn accumulate_data_batched<'a, F>(
+        reader: DataLogReader<'a>,
         schema: &WpilogSchema,
         registry: StructRegistry,
         unique_ts_count: usize,
@@ -248,7 +248,7 @@ impl WpilogConverter {
         .with_registry(&registry);
 
         let mut current_timestamp: Option<i64> = None;
-        let mut current_values: Vec<Option<PolarsValue>> = vec![None; schema.num_columns()];
+        let mut current_values: Vec<Option<PolarsValue<'a>>> = vec![None; schema.num_columns()];
         let mut finished_entries = std::collections::HashSet::new();
         let mut rows_in_batch: usize = 0;
 
@@ -318,17 +318,21 @@ impl WpilogConverter {
     }
 
     /// Parses a data record value based on its type.
-    fn parse_record_value(
-        record: &DataLogRecord<'_>,
+    ///
+    /// String/StringArray values borrow from the record's buffer (lifetime
+    /// `'a`) via `get_str`/`get_str_array` instead of allocating, since
+    /// valid-UTF-8 WPILog strings are the common case.
+    fn parse_record_value<'a>(
+        record: &DataLogRecord<'a>,
         dtype: &PolarsDataType,
         deserializer: &StructDeserializer,
-    ) -> Result<PolarsValue> {
+    ) -> Result<PolarsValue<'a>> {
         match dtype {
             PolarsDataType::Float64 => Ok(PolarsValue::Float64(record.get_double()?)),
             PolarsDataType::Float32 => Ok(PolarsValue::Float32(record.get_float()?)),
             PolarsDataType::Int64 => Ok(PolarsValue::Int64(record.get_integer()?)),
             PolarsDataType::Boolean => Ok(PolarsValue::Boolean(record.get_boolean()?)),
-            PolarsDataType::String => Ok(PolarsValue::String(record.get_string())),
+            PolarsDataType::String => Ok(PolarsValue::String(record.get_str())),
             PolarsDataType::BooleanArray => {
                 Ok(PolarsValue::BooleanArray(record.get_boolean_array()))
             }
@@ -339,7 +343,7 @@ impl WpilogConverter {
             PolarsDataType::Float64Array => {
                 Ok(PolarsValue::Float64Array(record.get_double_array()?))
             }
-            PolarsDataType::StringArray => Ok(PolarsValue::StringArray(record.get_string_array()?)),
+            PolarsDataType::StringArray => Ok(PolarsValue::StringArray(record.get_str_array()?)),
             PolarsDataType::Struct(struct_name) => {
                 // Deserialize struct data using the registry
                 let struct_value = deserializer.deserialize(struct_name, record.data)?;
