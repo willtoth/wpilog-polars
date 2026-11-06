@@ -8,6 +8,7 @@
 
 use crate::error::{Result, WpilogError};
 use byteorder::{LittleEndian, ReadBytesExt};
+use std::borrow::Cow;
 use std::io::Cursor;
 
 const CONTROL_START: u8 = 0;
@@ -176,6 +177,17 @@ impl<'a> DataLogRecord<'a> {
         }
     }
 
+    /// Zero-copy variant of `get_string`: borrows directly from the
+    /// underlying file buffer when the data is valid UTF-8 (the common
+    /// case, used on the hot parsing path), only allocating when it needs
+    /// to fall back to a lossy conversion.
+    pub fn get_str(&self) -> Cow<'a, str> {
+        match std::str::from_utf8(self.data) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(String::from_utf8_lossy(self.data).to_string()),
+        }
+    }
+
     /// Decodes msgpack data.
     pub fn get_msgpack(&self) -> Result<rmpv::Value> {
         rmpv::decode::read_value(&mut Cursor::new(&self.data))
@@ -258,6 +270,32 @@ impl<'a> DataLogRecord<'a> {
 
         Ok(result)
     }
+
+    /// Zero-copy variant of `get_string_array`: each element borrows
+    /// directly from the underlying file buffer when valid UTF-8, instead
+    /// of always allocating a fresh `String` per element.
+    pub fn get_str_array(&self) -> Result<Vec<Cow<'a, str>>> {
+        let mut cursor = Cursor::new(self.data);
+        let size = cursor.read_u32::<LittleEndian>()? as usize;
+
+        if size > (self.data.len() - 4) / 4 {
+            return Err(WpilogError::ParseError(format!(
+                "Invalid string array size: {}",
+                size
+            )));
+        }
+
+        let mut result = Vec::with_capacity(size);
+        let mut pos = 4;
+
+        for _ in 0..size {
+            let (s, new_pos) = read_inner_str(self.data, pos)?;
+            result.push(s);
+            pos = new_pos;
+        }
+
+        Ok(result)
+    }
 }
 
 /// Reads a length-prefixed string from within a buffer.
@@ -285,6 +323,36 @@ fn read_inner_string(data: &[u8], pos: usize) -> Result<(String, usize)> {
             // Fallback: use lossy UTF-8 conversion for binary data marked as strings
             String::from_utf8_lossy(&data[pos + 4..end]).to_string()
         }
+    };
+
+    Ok((s, end))
+}
+
+/// Zero-copy variant of `read_inner_string`: borrows the valid-UTF-8 common
+/// case directly from `data` instead of copying, falling back to an owned,
+/// lossily-converted `String` only when the bytes aren't valid UTF-8.
+fn read_inner_str(data: &[u8], pos: usize) -> Result<(Cow<'_, str>, usize)> {
+    if pos + 4 > data.len() {
+        return Err(WpilogError::ParseError(
+            "Invalid string size position".to_string(),
+        ));
+    }
+
+    let mut cursor = Cursor::new(&data[pos..pos + 4]);
+    let size = cursor.read_u32::<LittleEndian>()? as usize;
+    let end = pos + 4 + size;
+
+    if end > data.len() {
+        return Err(WpilogError::ParseError(format!(
+            "Invalid string size: {}",
+            size
+        )));
+    }
+
+    let bytes = &data[pos + 4..end];
+    let s = match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).to_string()),
     };
 
     Ok((s, end))

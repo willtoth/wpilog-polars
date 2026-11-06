@@ -11,15 +11,19 @@ use crate::struct_support::{build_struct_series, PolarsConverter, StructRegistry
 use crate::types::{PolarsDataType, PolarsValue};
 use polars::prelude::*;
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 /// A builder for a single column with sparse data support.
-pub struct ColumnBuilder {
+///
+/// `'a` is the lifetime of the underlying WPILog file buffer that
+/// `String`/`StringArray` values may borrow from (see `PolarsValue`).
+pub struct ColumnBuilder<'a> {
     name: String,
     dtype: PolarsDataType,
-    values: Vec<Option<PolarsValue>>,
+    values: Vec<Option<PolarsValue<'a>>>,
 }
 
-impl ColumnBuilder {
+impl<'a> ColumnBuilder<'a> {
     /// Creates a new ColumnBuilder with pre-allocated capacity.
     pub fn new(name: String, dtype: PolarsDataType, capacity: usize) -> Self {
         Self {
@@ -30,7 +34,7 @@ impl ColumnBuilder {
     }
 
     /// Adds a value to the builder.
-    pub fn push(&mut self, value: Option<PolarsValue>) {
+    pub fn push(&mut self, value: Option<PolarsValue<'a>>) {
         self.values.push(value);
     }
 
@@ -97,7 +101,7 @@ impl ColumnBuilder {
                 Ok(Series::new(self.name.as_str().into(), values))
             }
             PolarsDataType::String => {
-                let values: Vec<Option<String>> = self
+                let values: Vec<Option<Cow<'a, str>>> = self
                     .values
                     .into_iter()
                     .map(|opt| match opt {
@@ -105,7 +109,11 @@ impl ColumnBuilder {
                         _ => None,
                     })
                     .collect();
-                Ok(Series::new(self.name.as_str().into(), values))
+                // StringChunked::from_iter_options is generic over any
+                // AsRef<str>, so this does Polars' one necessary copy
+                // directly from the borrowed Cow -- no separate owned
+                // String allocation on our side first.
+                Ok(StringChunked::from_iter_options(self.name.as_str().into(), values.into_iter()).into_series())
             }
             PolarsDataType::BooleanArray => {
                 let values: Vec<Option<Series>> = self
@@ -160,7 +168,10 @@ impl ColumnBuilder {
                     .values
                     .into_iter()
                     .map(|opt| match opt {
-                        Some(PolarsValue::StringArray(v)) => Some(Series::new("".into(), v)),
+                        Some(PolarsValue::StringArray(v)) => Some(
+                            StringChunked::from_iter_values("".into(), v.into_iter())
+                                .into_series(),
+                        ),
                         _ => None,
                     })
                     .collect();
@@ -251,13 +262,18 @@ impl ColumnBuilder {
 }
 
 /// A collection of column builders for constructing a DataFrame.
-pub struct DataFrameBuilder<'a> {
+///
+/// Two independent lifetimes: `'data` is the WPILog file buffer that
+/// borrowed `String`/`StringArray` values point into, and `'reg` is the
+/// struct registry (an owned, unrelated object built during schema
+/// inference) used to convert struct columns.
+pub struct DataFrameBuilder<'data, 'reg> {
     timestamp: Vec<i64>,
-    columns: Vec<ColumnBuilder>,
-    registry: Option<&'a StructRegistry>,
+    columns: Vec<ColumnBuilder<'data>>,
+    registry: Option<&'reg StructRegistry>,
 }
 
-impl<'a> DataFrameBuilder<'a> {
+impl<'data, 'reg> DataFrameBuilder<'data, 'reg> {
     /// Creates a new DataFrameBuilder with pre-allocated capacity.
     /// Uses ~25 bytes per record as an estimate.
     pub fn new(
@@ -279,7 +295,7 @@ impl<'a> DataFrameBuilder<'a> {
     }
 
     /// Sets the struct registry for this builder.
-    pub fn with_registry(mut self, registry: &'a StructRegistry) -> Self {
+    pub fn with_registry(mut self, registry: &'reg StructRegistry) -> Self {
         self.registry = Some(registry);
         self
     }
@@ -293,8 +309,8 @@ impl<'a> DataFrameBuilder<'a> {
     pub fn push_row(
         &mut self,
         timestamp: i64,
-        mut values: Vec<Option<PolarsValue>>,
-    ) -> Vec<Option<PolarsValue>> {
+        mut values: Vec<Option<PolarsValue<'data>>>,
+    ) -> Vec<Option<PolarsValue<'data>>> {
         self.timestamp.push(timestamp);
 
         for (builder, value) in self.columns.iter_mut().zip(values.iter_mut()) {
