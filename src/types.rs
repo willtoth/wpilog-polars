@@ -170,12 +170,12 @@ impl PolarsValue {
             PolarsValue::Float32Array(_) => PolarsDataType::Float32Array,
             PolarsValue::Float64Array(_) => PolarsDataType::Float64Array,
             PolarsValue::StringArray(_) => PolarsDataType::StringArray,
-            PolarsValue::Struct(sv) => PolarsDataType::Struct(sv.struct_name.clone()),
+            PolarsValue::Struct(sv) => PolarsDataType::Struct(sv.struct_name.to_string()),
             PolarsValue::StructArray(svs) => {
                 // Get struct name from first element, or default to empty string
                 let struct_name = svs
                     .first()
-                    .map(|sv| sv.struct_name.clone())
+                    .map(|sv| sv.struct_name.to_string())
                     .unwrap_or_default();
                 PolarsDataType::StructArray(struct_name)
             }
@@ -302,11 +302,11 @@ mod tests {
         use crate::struct_support::StructValue;
 
         let struct_val1 = StructValue {
-            struct_name: "TestStruct".to_string(),
+            struct_name: "TestStruct".into(),
             fields: Vec::new(),
         };
         let struct_val2 = StructValue {
-            struct_name: "TestStruct".to_string(),
+            struct_name: "TestStruct".into(),
             fields: Vec::new(),
         };
 

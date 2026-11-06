@@ -21,7 +21,7 @@ impl StructRegistry {
         let layout = self.calculate_layout(&fields)?;
 
         let schema = StructSchema {
-            name: name.clone(),
+            name: std::sync::Arc::from(name.as_str()),
             fields: layout.fields,
             total_size: layout.total_size,
         };

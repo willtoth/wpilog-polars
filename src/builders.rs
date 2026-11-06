@@ -10,6 +10,7 @@ use crate::error::{Result, WpilogError};
 use crate::struct_support::{build_struct_series, PolarsConverter, StructRegistry};
 use crate::types::{PolarsDataType, PolarsValue};
 use polars::prelude::*;
+use rayon::prelude::*;
 
 /// A builder for a single column with sparse data support.
 pub struct ColumnBuilder {
@@ -283,28 +284,48 @@ impl<'a> DataFrameBuilder<'a> {
         self
     }
 
-    /// Adds a row to the builder, consuming the sparse column values.
-    /// Values is a sparse map from column index to value; ownership is moved into
-    /// each column builder instead of cloned, which matters for struct/array
-    /// columns whose values carry heap-allocated data.
-    pub fn push_row(&mut self, timestamp: i64, values: Vec<Option<PolarsValue>>) {
+    /// Adds a row to the builder, consuming the sparse column values, and
+    /// hands the now-empty row buffer back to the caller so it can be
+    /// reused for the next row instead of allocating a fresh one. Values is
+    /// a sparse map from column index to value; each slot is moved into
+    /// its column builder via `Option::take` (not cloned), which matters
+    /// for struct/array columns whose values carry heap-allocated data.
+    pub fn push_row(
+        &mut self,
+        timestamp: i64,
+        mut values: Vec<Option<PolarsValue>>,
+    ) -> Vec<Option<PolarsValue>> {
         self.timestamp.push(timestamp);
 
-        for (builder, value) in self.columns.iter_mut().zip(values) {
-            builder.push(value);
+        for (builder, value) in self.columns.iter_mut().zip(values.iter_mut()) {
+            builder.push(value.take());
         }
+
+        values
     }
 
     /// Builds a Polars DataFrame from the accumulated data.
+    ///
+    /// Converting each column's accumulated values into a `Series` is by
+    /// far the dominant cost of parsing (observed ~84% of total parse time
+    /// on a real-world log), and every column is independent of every
+    /// other, so this is built in parallel across all available cores
+    /// instead of one column at a time.
     pub fn build(self) -> Result<DataFrame> {
-        let mut columns = Vec::with_capacity(self.columns.len() + 1);
+        let registry = self.registry;
+        let series_results: Vec<Result<Series>> = self
+            .columns
+            .into_par_iter()
+            .map(|builder| builder.build(registry))
+            .collect();
+
+        let mut columns = Vec::with_capacity(series_results.len() + 1);
 
         // Add timestamp column first
         columns.push(Series::new("timestamp".into(), self.timestamp).into());
 
-        // Add all other columns
-        for builder in self.columns {
-            columns.push(builder.build(self.registry)?.into());
+        for series in series_results {
+            columns.push(series?.into());
         }
 
         DataFrame::new(columns).map_err(|e| WpilogError::PolarsError(e))

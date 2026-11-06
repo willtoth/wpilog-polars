@@ -1,7 +1,6 @@
 //! Binary deserializer for WPILib packed structs.
 
 use byteorder::{ByteOrder, LittleEndian};
-use std::cell::RefCell;
 
 use super::registry::StructRegistry;
 use super::types::*;
@@ -10,17 +9,12 @@ use crate::error::{Result, WpilogError};
 /// Deserializer for binary struct data.
 pub struct StructDeserializer<'a> {
     registry: &'a StructRegistry,
-    /// Cache for last schema lookup to avoid repeated HashMap lookups
-    last_schema_cache: RefCell<Option<(String, &'a StructSchema)>>,
 }
 
 impl<'a> StructDeserializer<'a> {
     /// Create a new deserializer with the given registry.
     pub fn new(registry: &'a StructRegistry) -> Self {
-        Self {
-            registry,
-            last_schema_cache: RefCell::new(None),
-        }
+        Self { registry }
     }
 
     /// Get a reference to the registry.
@@ -28,24 +22,19 @@ impl<'a> StructDeserializer<'a> {
         self.registry
     }
 
-    /// Get schema with caching to avoid repeated HashMap lookups
+    /// Look up a struct's schema in the registry.
+    ///
+    /// There used to be a single-entry cache here keyed by a freshly
+    /// allocated `String`, but it was a net loss: records from different
+    /// struct columns interleave in the file, and deserializing a nested
+    /// struct field recurses into this same call and overwrites the cache
+    /// before the outer call returns, so it missed on almost every call
+    /// while still paying for the allocation. `HashMap::get` on `&str` is
+    /// already O(1) and allocation-free, so just call it directly.
     fn get_schema(&self, struct_name: &str) -> Result<&'a StructSchema> {
-        // Check cache first
-        if let Some((cached_name, cached_schema)) = self.last_schema_cache.borrow().as_ref() {
-            if cached_name == struct_name {
-                return Ok(*cached_schema);
-            }
-        }
-
-        // Cache miss - look up in registry
-        let schema = self.registry.get(struct_name).ok_or_else(|| {
+        self.registry.get(struct_name).ok_or_else(|| {
             WpilogError::SchemaError(format!("Struct '{}' not found in registry", struct_name))
-        })?;
-
-        // Cache the result
-        *self.last_schema_cache.borrow_mut() = Some((struct_name.to_string(), schema));
-
-        Ok(schema)
+        })
     }
 
     /// Deserialize a struct from binary data.
@@ -78,7 +67,10 @@ impl<'a> StructDeserializer<'a> {
         }
 
         Ok(StructValue {
-            struct_name: struct_name.to_string(),
+            // Cloning the schema's Arc<str> is a refcount bump, not an
+            // allocation like `struct_name.to_string()` would be -- this
+            // runs on every single record deserialized.
+            struct_name: schema.name.clone(),
             fields,
         })
     }
@@ -282,7 +274,10 @@ impl IntegerType {
 /// per-field String hashing/cloning on every record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructValue {
-    pub struct_name: String,
+    /// Shared with the schema's `StructSchema::name` (an `Arc<str>` clone
+    /// is a refcount bump, not an allocation) since every record of this
+    /// struct type carries the identical name.
+    pub struct_name: std::sync::Arc<str>,
     pub fields: Vec<FieldValue>,
 }
 
@@ -339,7 +334,7 @@ mod tests {
         let result = deserializer.deserialize("Translation2d", &data).unwrap();
         let schema = registry.get("Translation2d").unwrap();
 
-        assert_eq!(result.struct_name, "Translation2d");
+        assert_eq!(result.struct_name.as_ref(), "Translation2d");
         assert_eq!(result.fields.len(), 2);
 
         match result.get(schema, "x").unwrap() {
@@ -484,7 +479,7 @@ mod tests {
 
         match result.get(schema, "translation").unwrap() {
             FieldValue::Struct(nested) => {
-                assert_eq!(nested.struct_name, "Translation2d");
+                assert_eq!(nested.struct_name.as_ref(), "Translation2d");
 
                 match nested.get(inner_schema, "x").unwrap() {
                     FieldValue::Float64(v) => assert_eq!(*v, 1.0),
