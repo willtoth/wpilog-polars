@@ -6,7 +6,7 @@ description = "High-performance conversion of WPILog binary data directly to Pol
 license = "MIT"
 
 [dependencies]
-polars = { version = "0.51.0", features = ["lazy", "parquet", "csv"] }
+polars = { version = "0.55.2", features = ["lazy", "parquet", "csv"] }
 byteorder = "1.5"
 thiserror = "2.0"
 rmpv = "1.3"

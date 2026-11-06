@@ -343,6 +343,7 @@ impl<'data, 'reg> DataFrameBuilder<'data, 'reg> {
     /// other, so this is built in parallel across all available cores
     /// instead of one column at a time.
     pub fn build(self) -> Result<DataFrame> {
+        let height = self.timestamp.len();
         let registry = self.registry;
         let series_results: Vec<Result<Series>> = self
             .columns
@@ -359,7 +360,7 @@ impl<'data, 'reg> DataFrameBuilder<'data, 'reg> {
             columns.push(series?.into());
         }
 
-        DataFrame::new(columns).map_err(|e| WpilogError::PolarsError(e))
+        DataFrame::new(height, columns).map_err(|e| WpilogError::PolarsError(e))
     }
 
     /// Returns the number of rows currently in the builder.
