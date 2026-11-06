@@ -199,8 +199,8 @@ impl WpilogConverter {
             // If this is a new timestamp, flush the previous row
             if let Some(ts) = current_timestamp {
                 if ts != record.timestamp as i64 {
-                    builder.push_row(ts, &current_values);
-                    current_values = vec![None; schema.num_columns()];
+                    let row = std::mem::replace(&mut current_values, vec![None; schema.num_columns()]);
+                    builder.push_row(ts, row);
                     current_timestamp = Some(record.timestamp as i64);
                 }
             } else {
@@ -214,7 +214,7 @@ impl WpilogConverter {
 
         // Flush the last row
         if let Some(ts) = current_timestamp {
-            builder.push_row(ts, &current_values);
+            builder.push_row(ts, current_values);
         }
 
         // Build the DataFrame
@@ -281,9 +281,9 @@ impl WpilogConverter {
             // If this is a new timestamp, flush the previous row
             if let Some(ts) = current_timestamp {
                 if ts != record.timestamp as i64 {
-                    builder.push_row(ts, &current_values);
+                    let row = std::mem::replace(&mut current_values, vec![None; schema.num_columns()]);
+                    builder.push_row(ts, row);
                     rows_in_batch += 1;
-                    current_values = vec![None; schema.num_columns()];
                     current_timestamp = Some(record.timestamp as i64);
 
                     // Check if we've accumulated enough rows for a batch
@@ -310,7 +310,7 @@ impl WpilogConverter {
 
         // Flush the last row
         if let Some(ts) = current_timestamp {
-            builder.push_row(ts, &current_values);
+            builder.push_row(ts, current_values);
             rows_in_batch += 1;
         }
 
@@ -325,7 +325,7 @@ impl WpilogConverter {
 
     /// Parses a data record value based on its type.
     fn parse_record_value(
-        record: &DataLogRecord,
+        record: &DataLogRecord<'_>,
         dtype: &PolarsDataType,
         deserializer: &StructDeserializer,
     ) -> Result<PolarsValue> {
@@ -348,7 +348,7 @@ impl WpilogConverter {
             PolarsDataType::StringArray => Ok(PolarsValue::StringArray(record.get_string_array()?)),
             PolarsDataType::Struct(struct_name) => {
                 // Deserialize struct data using the registry
-                let struct_value = deserializer.deserialize(struct_name, &record.data)?;
+                let struct_value = deserializer.deserialize(struct_name, record.data)?;
                 Ok(PolarsValue::Struct(struct_value))
             }
             PolarsDataType::StructArray(struct_name) => {

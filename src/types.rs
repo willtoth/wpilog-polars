@@ -303,11 +303,11 @@ mod tests {
 
         let struct_val1 = StructValue {
             struct_name: "TestStruct".to_string(),
-            fields: std::collections::HashMap::new(),
+            fields: Vec::new(),
         };
         let struct_val2 = StructValue {
             struct_name: "TestStruct".to_string(),
-            fields: std::collections::HashMap::new(),
+            fields: Vec::new(),
         };
 
         let array_value = PolarsValue::StructArray(vec![struct_val1, struct_val2]);

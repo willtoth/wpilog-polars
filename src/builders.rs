@@ -7,7 +7,7 @@
 //! - Proper Polars List serialization for array types
 
 use crate::error::{Result, WpilogError};
-use crate::struct_support::{PolarsConverter, StructRegistry};
+use crate::struct_support::{build_struct_series, PolarsConverter, StructRegistry};
 use crate::types::{PolarsDataType, PolarsValue};
 use polars::prelude::*;
 
@@ -167,10 +167,10 @@ impl ColumnBuilder {
                 Ok(list_series)
             }
             PolarsDataType::Struct(ref struct_name) => {
-                // Convert struct values to Polars structs
+                // Convert struct values to Polars structs, columnarly (one
+                // pass building each leaf field's Series across all rows,
+                // instead of one Series per row stitched together).
                 if let Some(reg) = registry {
-                    let converter = PolarsConverter::new(reg);
-
                     // Collect struct values, preserving None for sparse data
                     let struct_values: Vec<Option<crate::struct_support::StructValue>> = self
                         .values
@@ -181,16 +181,9 @@ impl ColumnBuilder {
                         })
                         .collect();
 
-                    if struct_values.is_empty() {
-                        // Return empty struct series
-                        let dtype = converter.schema_to_dtype(struct_name)?;
-                        return Ok(Series::new_empty(self.name.as_str().into(), &dtype));
-                    }
-
-                    // Convert all struct values to a single series, preserving nulls
-                    let series =
-                        converter.optional_values_to_series(struct_name, &struct_values)?;
-                    Ok(series.with_name(self.name.as_str().into()))
+                    let rows: Vec<Option<&crate::struct_support::StructValue>> =
+                        struct_values.iter().map(|opt| opt.as_ref()).collect();
+                    build_struct_series(reg, struct_name, &rows, self.name.as_str())
                 } else {
                     // Fallback: convert to hex strings if no registry available
                     Err(WpilogError::SchemaError(
@@ -199,7 +192,11 @@ impl ColumnBuilder {
                 }
             }
             PolarsDataType::StructArray(ref struct_name) => {
-                // Convert struct array values to Polars List(Struct)
+                // Convert struct array values to Polars List(Struct). Each
+                // row's array is small and fully present (never individually
+                // sparse within itself), so it's built with one columnar
+                // call to build_struct_series per row; only the outer
+                // per-row Series are collected into the final List column.
                 if let Some(reg) = registry {
                     let converter = PolarsConverter::new(reg);
 
@@ -225,8 +222,9 @@ impl ColumnBuilder {
                     for opt_structs in struct_array_values {
                         let series = match opt_structs {
                             Some(structs) if !structs.is_empty() => {
-                                // Convert array of structs to a series
-                                converter.values_to_series(struct_name, &structs)?
+                                let rows: Vec<Option<&crate::struct_support::StructValue>> =
+                                    structs.iter().map(Some).collect();
+                                build_struct_series(reg, struct_name, &rows, "")?
                             }
                             _ => {
                                 // Empty or null array
@@ -285,17 +283,15 @@ impl<'a> DataFrameBuilder<'a> {
         self
     }
 
-    /// Adds a row to the builder.
-    /// Values is a sparse map from column index to value.
-    pub fn push_row(&mut self, timestamp: i64, values: &[Option<PolarsValue>]) {
+    /// Adds a row to the builder, consuming the sparse column values.
+    /// Values is a sparse map from column index to value; ownership is moved into
+    /// each column builder instead of cloned, which matters for struct/array
+    /// columns whose values carry heap-allocated data.
+    pub fn push_row(&mut self, timestamp: i64, values: Vec<Option<PolarsValue>>) {
         self.timestamp.push(timestamp);
 
-        for (i, builder) in self.columns.iter_mut().enumerate() {
-            if let Some(value) = values.get(i) {
-                builder.push(value.clone());
-            } else {
-                builder.push_null();
-            }
+        for (builder, value) in self.columns.iter_mut().zip(values) {
+            builder.push(value);
         }
     }
 
@@ -364,13 +360,13 @@ mod tests {
 
         builder.push_row(
             1000,
-            &[
+            vec![
                 Some(PolarsValue::Float64(1.5)),
                 Some(PolarsValue::Int64(42)),
             ],
         );
 
-        builder.push_row(2000, &[None, Some(PolarsValue::Int64(43))]);
+        builder.push_row(2000, vec![None, Some(PolarsValue::Int64(43))]);
 
         let df = builder.build().unwrap();
         assert_eq!(df.height(), 2);

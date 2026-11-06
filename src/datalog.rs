@@ -31,14 +31,17 @@ pub struct MetadataRecordData {
 }
 
 /// A record in the data log.
-#[derive(Debug, Clone)]
-pub struct DataLogRecord {
+///
+/// `data` borrows directly from the underlying file buffer (or mmap) instead of
+/// owning a copy, so iterating records does not allocate or memcpy per record.
+#[derive(Debug, Clone, Copy)]
+pub struct DataLogRecord<'a> {
     pub entry: u32,
     pub timestamp: u64,
-    pub data: Vec<u8>,
+    pub data: &'a [u8],
 }
 
-impl DataLogRecord {
+impl<'a> DataLogRecord<'a> {
     /// Returns true if the record is a control record (entry ID 0).
     pub fn is_control(&self) -> bool {
         self.entry == 0
@@ -162,13 +165,13 @@ impl DataLogRecord {
     /// Decodes a string data record.
     /// Uses lossy UTF-8 conversion as a fallback for binary data marked as strings.
     pub fn get_string(&self) -> String {
-        match String::from_utf8(self.data.clone()) {
-            Ok(s) => s,
+        match std::str::from_utf8(self.data) {
+            Ok(s) => s.to_string(),
             Err(_) => {
                 // Fallback: use lossy UTF-8 conversion for binary data marked as strings
                 // This handles cases where the WPILog schema declares a field as string
                 // but it actually contains binary/msgpack data
-                String::from_utf8_lossy(&self.data).to_string()
+                String::from_utf8_lossy(self.data).to_string()
             }
         }
     }
@@ -354,7 +357,7 @@ pub struct DataLogIterator<'a> {
 }
 
 impl<'a> Iterator for DataLogIterator<'a> {
-    type Item = Result<DataLogRecord>;
+    type Item = Result<DataLogRecord<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.data.len() < self.pos + 4 {
@@ -382,7 +385,7 @@ impl<'a> Iterator for DataLogIterator<'a> {
             return None;
         }
 
-        let data = self.data[self.pos + header_len..self.pos + header_len + size].to_vec();
+        let data = &self.data[self.pos + header_len..self.pos + header_len + size];
 
         let record = DataLogRecord {
             entry: entry as u32,
