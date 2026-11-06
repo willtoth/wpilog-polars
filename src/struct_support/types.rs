@@ -1,11 +1,15 @@
 //! Core types for WPILib struct support.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A complete struct schema definition.
 #[derive(Debug, Clone)]
 pub struct StructSchema {
-    pub name: String,
+    /// `Arc<str>` instead of `String` so every `StructValue` deserialized
+    /// against this schema can cheaply clone the name (a refcount bump)
+    /// instead of allocating it fresh on every record.
+    pub name: Arc<str>,
     pub fields: Vec<StructField>,
     pub total_size: usize,
 }

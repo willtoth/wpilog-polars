@@ -183,24 +183,23 @@ impl WpilogConverter {
                 continue;
             }
 
-            // Get column info for this entry
+            // Find the column index for this entry (single O(1) HashMap
+            // lookup instead of two: get_column_by_entry and
+            // column_index_by_entry used to each hash the same entry id
+            // independently on every record).
             // Skip entries that aren't in the schema (e.g., structschema entries)
-            let column_info = match schema.get_column_by_entry(record.entry) {
-                Some(info) => info,
-                None => continue, // Skip this entry
-            };
-
-            // Find the column index (O(1) lookup via HashMap)
             let column_index = match schema.column_index_by_entry(record.entry) {
                 Some(idx) => idx,
-                None => continue,
+                None => continue, // Skip this entry
             };
+            let column_info = &schema.columns()[column_index];
 
-            // If this is a new timestamp, flush the previous row
+            // If this is a new timestamp, flush the previous row. push_row
+            // hands back the now-empty buffer so it can be reused for the
+            // next row instead of allocating a fresh Vec every time.
             if let Some(ts) = current_timestamp {
                 if ts != record.timestamp as i64 {
-                    let row = std::mem::replace(&mut current_values, vec![None; schema.num_columns()]);
-                    builder.push_row(ts, row);
+                    current_values = builder.push_row(ts, current_values);
                     current_timestamp = Some(record.timestamp as i64);
                 }
             } else {
@@ -268,21 +267,16 @@ impl WpilogConverter {
                 continue;
             }
 
-            let column_info = match schema.get_column_by_entry(record.entry) {
-                Some(info) => info,
-                None => continue,
-            };
-
             let column_index = match schema.column_index_by_entry(record.entry) {
                 Some(idx) => idx,
                 None => continue,
             };
+            let column_info = &schema.columns()[column_index];
 
             // If this is a new timestamp, flush the previous row
             if let Some(ts) = current_timestamp {
                 if ts != record.timestamp as i64 {
-                    let row = std::mem::replace(&mut current_values, vec![None; schema.num_columns()]);
-                    builder.push_row(ts, row);
+                    current_values = builder.push_row(ts, current_values);
                     rows_in_batch += 1;
                     current_timestamp = Some(record.timestamp as i64);
 
