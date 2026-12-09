@@ -33,6 +33,29 @@ impl WpilogConverter {
         Self::accumulate_data(reader, &schema, registry, unique_ts_count)
     }
 
+    /// Like [`Self::from_bytes`], but only decodes entries whose name passes
+    /// `select`. Records of other entries are skipped without being decoded.
+    /// Struct schemas are always read, so selected struct entries still decode.
+    pub fn from_bytes_selected(data: &[u8], select: &dyn Fn(&str) -> bool) -> Result<DataFrame> {
+        let reader = DataLogReader::new(data);
+
+        if !reader.is_valid() {
+            return Err(WpilogError::InvalidFormat(
+                "Invalid WPILog file header".to_string(),
+            ));
+        }
+
+        let (registry, mut schema, unique_ts_count) = Self::build_registry_and_schema(&reader)?;
+        schema.retain(|c| select(&c.name));
+        if schema.num_columns() == 0 {
+            return Ok(DataFrame::new_infer_height(vec![Column::new_empty(
+                "timestamp".into(),
+                &DataType::Int64,
+            )])?);
+        }
+        Self::accumulate_data(reader, &schema, registry, unique_ts_count)
+    }
+
     /// First pass: builds struct registry from structschema entries and infers schema.
     /// Also counts unique timestamps for capacity estimation.
     /// Returns (registry, schema, unique_timestamp_count).
