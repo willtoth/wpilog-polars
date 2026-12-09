@@ -44,6 +44,17 @@ impl WpilogSchema {
         self.columns.push(column);
     }
 
+    /// Keeps only the columns for which `keep` returns true.
+    pub fn retain(&mut self, mut keep: impl FnMut(&ColumnInfo) -> bool) {
+        self.columns.retain(|c| keep(c));
+        self.entry_to_index = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.entry_id, i))
+            .collect();
+    }
+
     /// Gets column information by entry ID.
     pub fn get_column_by_entry(&self, entry_id: u32) -> Option<&ColumnInfo> {
         self.entry_to_index

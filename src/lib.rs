@@ -134,6 +134,33 @@ impl WpilogParser {
         WpilogConverter::from_bytes(&mmap)
     }
 
+    /// Parses only the entries whose name passes `select`.
+    ///
+    /// Records belonging to other entries are skipped without being decoded,
+    /// which is much faster than parsing everything and dropping columns
+    /// afterwards when only a few entries are needed.
+    ///
+    /// ```no_run
+    /// use wpilog_polars::WpilogParser;
+    ///
+    /// let data = std::fs::read("robot.wpilog")?;
+    /// let df = WpilogParser::from_bytes_selected(&data, |name| name.starts_with("/Drive/"))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn from_bytes_selected(data: &[u8], select: impl Fn(&str) -> bool) -> Result<DataFrame> {
+        WpilogConverter::from_bytes_selected(data, &select)
+    }
+
+    /// Memory-mapped variant of [`WpilogParser::from_bytes_selected`].
+    pub fn from_file_selected<P: AsRef<Path>>(
+        path: P,
+        select: impl Fn(&str) -> bool,
+    ) -> Result<DataFrame> {
+        let file = File::open(path)?;
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        WpilogConverter::from_bytes_selected(&mmap, &select)
+    }
+
     /// Processes a WPILog file in batches, calling `on_batch` for each chunk.
     ///
     /// Returns the Polars `Schema` (from pass 1) so the caller can initialize
